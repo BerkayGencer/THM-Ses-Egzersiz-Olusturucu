@@ -36,7 +36,7 @@ def parse(data):
             scale[(SEMI[n["step"]] + 12 * (n["octave"] - 4) + n["alter"])] = name(n)
             text = note.findtext("lyric/text")
             if text:
-                current = {"text": text, "measure": m.get("number"), "notes": []}
+                current = {"syl": note.findtext("lyric/syllabic", "single"), "text": text, "measure": m.get("number"), "notes": []}
                 syllables.append(current)
                 phrase.append(current)
             if current:
@@ -52,106 +52,19 @@ def parse(data):
         phrases.append(phrase)
     return meter, tempo, syllables, phrases, [scale[k] for k in sorted(scale)]
 
-def pluck(f, size, rate):
-    """Karplus-Strong tel modeli; kesirli gecikme koma perdesini korur."""
-    rnd = random.Random(int(f * 100))
-    d = rate / f - 0.5
-    di, fr = int(d), d - int(d)
-    start = di + 2
-    noise = [rnd.uniform(-1, 1) for _ in range(start)]
-    mean = sum(noise) / start
-    y = [v - mean for v in noise] + [0.0] * size
-    damp = 0.996
-    for i in range(start, start + size):
-        x0 = y[i - di] * (1 - fr) + y[i - di - 1] * fr
-        x1 = y[i - di - 1] * (1 - fr) + y[i - di - 2] * fr
-        y[i] = damp * 0.5 * (x0 + x1)
-    return y[start:]
-
-def load_sample(data):
-    """Kaydedilen tek bağlama vuruşunu okur ve perdesini bulur."""
-    with wave.open(io.BytesIO(data)) as w:
-        if w.getsampwidth() != 2:
-            raise ValueError("16 bit WAV gerekli")
-        ch, rate = w.getnchannels(), w.getframerate()
-        raw = w.readframes(w.getnframes())
-    x = [v / 32768 for v in struct.unpack(f"<{len(raw)//2}h", raw)][::ch]
-    peak = max(map(abs, x), default=0)
-    if peak < 0.02:
-        raise ValueError("kayıt çok sessiz")
-    start = next(i for i, v in enumerate(x) if abs(v) > 0.15 * peak)
-    x = [v * 0.8 / peak for v in x[start:start + rate * 3]]
-    seg = x[int(rate * 0.05):int(rate * 0.05) + 2048]
-    lo, hi = int(rate / 700), int(rate / 80)
-    if len(seg) <= hi * 2:
-        raise ValueError("kayıt çok kısa")
-    def corr(lag):
-        a, b = seg[:-lag], seg[lag:]
-        e = math.sqrt(sum(v * v for v in a) * sum(v * v for v in b)) or 1
-        return sum(p * q for p, q in zip(a, b)) / e
-    c = {lag: corr(lag) for lag in range(lo, hi + 1)}
-    best = max(c.values())
-    lag = next(l for l in range(lo + 1, hi) if c[l] > 0.9 * best and c[l] >= c[l - 1] and c[l] >= c[l + 1])
-    l, m, r = c[lag - 1], c[lag], c[lag + 1]
-    exact = lag + 0.5 * (l - r) / ((l - 2 * m + r) or -1)
-    return x, rate, rate / exact
-
-def from_sample(sample, f, size, rate):
-    x, sr, f0 = sample
-    step, out = f / f0 * sr / rate, [0.0] * size
-    for i in range(size):
-        p = i * step
-        j = int(p)
-        if j + 1 >= len(x):
-            break
-        out[i] = x[j] + (x[j + 1] - x[j]) * (p - j)
-    return out
-
-def norm(t):
-    t = t.replace("I", "ı").replace("İ", "i").lower()
-    return "".join(c for c in t.translate(str.maketrans("âîû", "aiu")) if c.isalpha())
-
-def align(text, syllables):
-    """Yazılan dizeleri notadaki hecelerle harf harf eşleştirir."""
-    heard, owner = "", []
-    for k, syl in enumerate(syllables):
-        heard += norm(syl["text"])
-        owner += [k] * len(norm(syl["text"]))
-    lines = [[w for w in row.split() if norm(w)] for row in text.splitlines()]
-    lines = [row for row in lines if row]
-    typed = "".join(norm(w) for row in lines for w in row)
-    at = {}
-    for b in difflib.SequenceMatcher(None, typed, heard, autojunk=False).get_matching_blocks():
-        for i in range(b.size):
-            at[b.a + i] = owner[b.b + i]
-    pos, result = 0, []
-    for row in lines:
-        words = []
-        for w in row:
-            ks = [at[i] for i in range(pos, pos + len(norm(w))) if i in at]
-            pos += len(norm(w))
-            if ks:
-                words.append((w, min(ks), max(ks)))
-        if words:
-            result.append(words)
-    return result, len(at) / max(len(typed), len(heard), 1)
-
-def audio(notes, speed, shift, drone, sample=None):
-    """Yapay bağlama benzeri tını; koma farkı frekansa yansır."""
+def audio(notes, speed, shift, drone):
+    """Yaklaşık perde sesi; koma farkı frekansa yansır."""
     rate, out = 22050, []
     la = 440 * 2 ** (shift / 12)
     for n in notes:
         f = la * 2 ** ((SEMI[n["step"]] + 12 * (n["octave"] - 4) + n["alter"]) / 12)
         size = int(rate * n["beats"] * 60 / speed)
-        if sample:
-            a = b = from_sample(sample, f, size, rate)
-        else:
-            a, b = pluck(f, size, rate), pluck(f * 1.0015, size, rate)
         for i in range(size):
-            fade = min(1, (size - i) / 200)
+            t = i / rate
+            env = min(1, i / 300, (size - i) / 300)
+            v = math.sin(2 * math.pi * f * t) + 0.3 * math.sin(4 * math.pi * f * t)
             d = math.sin(2 * math.pi * la / 2 * len(out) / rate) if drone else 0
-            v = 0.38 * fade * (a[i] + b[i]) + 0.08 * d
-            out.append(int(32767 * max(-1, min(1, v))))
+            out.append(int(32767 * (0.4 * env * v + 0.12 * d) / 1.3))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -197,9 +110,9 @@ def staff(notes, speed):
     svg = f'<svg width="{width+10}" height="165" viewBox="0 0 {width+10} 165">{"".join(parts)}</svg>'
     return svg, times
 
-def player(notes, speed, shift, drone, sample=None):
+def player(notes, speed, shift, drone):
     svg, times = staff(notes, speed)
-    src = base64.b64encode(audio(notes, speed, shift, drone, sample)).decode()
+    src = base64.b64encode(audio(notes, speed, shift, drone)).decode()
     page = f"""<div style="background:#fff;color:#111;border-radius:8px;font-family:sans-serif">
 <div id="box" style="overflow-x:auto">{svg}</div>
 <audio id="a" controls style="width:100%" src="data:audio/wav;base64,{src}"></audio></div>
@@ -226,60 +139,86 @@ tick();
 def line(notes):
     return " – ".join(name(n) for n in notes)
 
+def split_words(syllables):
+    """Notadaki syllabic işaretlerinden kelimeleri kurar."""
+    words, cur = [], []
+    for s in syllables:
+        cur.append(s)
+        if s["syl"] in ("single", "end"):
+            words.append(cur)
+            cur = []
+    return words + ([cur] if cur else [])
+
+def split_sentences(phrases):
+    """Her tekrar bölümünü ikişer ölçülük cümlelere ayırır."""
+    result = []
+    for p in phrases:
+        bars = list(dict.fromkeys(s["measure"] for s in p))
+        for i in range(0, len(bars), 2):
+            result.append([s for s in p if s["measure"] in bars[i:i + 2]])
+    return result
+
+def scale_steps(scale_notes, last):
+    one = lambda n, beats=1: dict(n, beats=beats, text=NAMES[n["step"]])
+    k = next(i for i, n in enumerate(scale_notes) if name(n) == name(last))
+    up = list(range(k, len(scale_notes)))
+    path = up + up[::-1][1:] + list(range(k - 1, -1, -1)) + list(range(1, k + 1))
+    steps = [("Dizi: karardan çıkış ve iniş", [one(scale_notes[i]) for i in path])]
+    thirds = [one(scale_notes[j], 0.5) for i in range(k, len(scale_notes) - 2) for j in (i, i + 1, i + 2)]
+    if thirds:
+        steps.append(("Dizi: üçlü kalıplar", thirds + [one(scale_notes[k], 2)]))
+    for i, n in enumerate(scale_notes):
+        if koma(n) and 0 < i < len(scale_notes) - 1:
+            steps.append((f"Dizi: komalı perde {name(n)}", [one(scale_notes[j], 2) for j in (i - 1, i, i + 1, i, i - 1)]))
+    return steps
+
 def main():
     st.title("Türküden Ses Alıştırmaları")
     file = st.file_uploader("MusicXML dosyası", type=["musicxml", "xml"])
     if not file:
         return
-    meter, tempo, syllables, _, scale = parse(file.getvalue())
+    meter, tempo, syllables, phrases, _ = parse(file.getvalue())
     if not syllables:
         st.error("Dosyada söz bulunamadı.")
         return
-    text = st.text_area("Sözler (her satıra bir dize)", key=file.name, height=170)
     speed = st.slider("Hız (dörtlük/dakika)", 30, 160, int(tempo * 0.6))
     shift = st.slider("Aktarım (yarım ses)", -12, 6, 0)
-    drone = st.checkbox("La dem sesi", False)
+    drone = st.checkbox("La dem sesi", True)
 
-    sample = None
-    with st.expander("Kendi bağlamanızın sesini kullanın"):
-        st.write("Sessiz ortamda La perdesine bir kez vurup sesi 2-3 saniye uzatın.")
-        rec = st.audio_input("Kayıt") if hasattr(st, "audio_input") else None
-        rec = rec or st.file_uploader("veya WAV yükleyin", type=["wav"])
-        if rec:
-            try:
-                sample = load_sample(rec.getvalue())
-                st.success(f"Algılanan perde: {sample[2]:.1f} Hz")
-            except Exception as e:
-                st.error(f"Kayıt kullanılamadı: {e}")
+    every = [n for s in syllables for n in s["notes"]]
+    pitches = {name(n): n for n in every}
+    scale_notes = sorted(pitches.values(), key=lambda n: SEMI[n["step"]] + 12 * n["octave"] + n["alter"])
+    notes = lambda part: [n for s in part for n in s["notes"]]
+    label = lambda part: "".join(s["text"] for s in part)
 
-    lines, score = align(text, syllables)
-    if not lines:
-        st.info("Kelime ve cümle alıştırmaları için sözleri dize dize yazın.")
-        return
-    if score < 0.85:
-        st.warning("Yazılan sözler notadaki hecelerle tam uyuşmuyor. Kontrol edin.")
+    marked = any(s["syl"] != "single" for s in syllables)
+    if marked:
+        words = [(label(w), notes(w)) for w in split_words(syllables)]
+    else:
+        st.warning("Bu notada kelime sınırı işaretli değil; kelime yerine ölçülük söz grupları gösteriliyor.")
+        bars = dict.fromkeys(s["measure"] for s in syllables)
+        words = [(" ".join(s["text"] for s in syllables if s["measure"] == m), notes([s for s in syllables if s["measure"] == m])) for m in bars]
+    sentences = split_sentences(phrases)
 
-    def notes(a, b):
-        return [n for s in syllables[a:b + 1] for n in s["notes"]]
+    def text_of(part):
+        if marked:
+            return " ".join(label(w) for w in split_words(part))
+        return " ".join(s["text"] for s in part)
 
-    steps = []
-    for i, words in enumerate(lines, 1):
-        for w, a, b in words:
-            steps.append((f"Dize {i} · Kelime: {w}", a, b))
-        steps.append((f"Dize {i} · Cümle: " + " ".join(w for w, _, _ in words), words[0][1], words[-1][2]))
-        if i % 2 == 0:
-            prev = lines[i - 2]
-            steps.append((f"Dize {i-1}-{i} birlikte", prev[0][1], words[-1][2]))
-    steps.append(("Bütün söz bölümü", 0, len(syllables) - 1))
-
-    st.header("Kelimeden cümleye")
-    k = st.selectbox("Adım", range(len(steps)), format_func=lambda i: f"{i+1}/{len(steps)} {steps[i][0]}")
-    title, a, b = steps[k]
+    pairs = [sentences[i] + sentences[i + 1] for i in range(0, len(sentences) - 1, 2)]
+    stages = {
+        "1. Ses dizisi": scale_steps(scale_notes, every[-1]),
+        "2. Kelimeler": words,
+        "3. Cümleler": [(text_of(p), notes(p)) for p in sentences] + [(text_of(p), notes(p)) for p in pairs],
+        "4. Eserin bütünü": [("Bütün söz bölümü", every)],
+    }
+    stage = st.radio("Aşama", list(stages))
+    steps = stages[stage]
+    k = st.selectbox("Alıştırma", range(len(steps)), format_func=lambda i: f"{i+1}/{len(steps)} {steps[i][0]}", key=stage)
+    part = steps[k][1]
     st.write("Önce dinleyin, sonra “a” ile, en son sözle söyleyin.")
-    if meter == "9/8":
-        st.caption("Usul 9/8: 2+2+2+3")
-    st.caption(line(notes(a, b)))
-    player(notes(a, b), speed, shift, drone, sample)
+    st.caption(line(part))
+    player(part, speed, shift, drone)
 
 if __name__ == "__main__":
     main()
