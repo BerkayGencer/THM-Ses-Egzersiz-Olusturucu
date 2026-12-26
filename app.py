@@ -1,6 +1,7 @@
-import io, math, struct, wave
+import base64, html, io, json, math, random, struct, wave
 import xml.etree.ElementTree as ET
 import streamlit as st
+import streamlit.components.v1 as components
 
 NAMES = {"C": "Do", "D": "Re", "E": "Mi", "F": "Fa", "G": "Sol", "A": "La", "B": "Si"}
 SEMI = {"C": -9, "D": -7, "E": -5, "F": -4, "G": -2, "A": 0, "B": 2}  # La4'e göre
@@ -39,6 +40,7 @@ def parse(data):
                 syllables.append(current)
                 phrase.append(current)
             if current:
+                n["text"] = text or ""
                 current["notes"].append(n)
             for s in note.findall("notations/slur"):
                 slur = s.get("type") == "start"
@@ -50,19 +52,35 @@ def parse(data):
         phrases.append(phrase)
     return meter, tempo, syllables, phrases, [scale[k] for k in sorted(scale)]
 
+def pluck(f, size, rate):
+    """Karplus-Strong tel modeli; kesirli gecikme koma perdesini korur."""
+    rnd = random.Random(int(f * 100))
+    d = rate / f - 0.5
+    di, fr = int(d), d - int(d)
+    start = di + 2
+    noise = [rnd.uniform(-1, 1) for _ in range(start)]
+    mean = sum(noise) / start
+    y = [v - mean for v in noise] + [0.0] * size
+    damp = 0.996
+    for i in range(start, start + size):
+        x0 = y[i - di] * (1 - fr) + y[i - di - 1] * fr
+        x1 = y[i - di - 1] * (1 - fr) + y[i - di - 2] * fr
+        y[i] = damp * 0.5 * (x0 + x1)
+    return y[start:]
+
 def audio(notes, speed, shift, drone):
-    """Yaklaşık perde sesi; koma farkı frekansa yansır."""
+    """Yapay bağlama benzeri tını; koma farkı frekansa yansır."""
     rate, out = 22050, []
     la = 440 * 2 ** (shift / 12)
     for n in notes:
         f = la * 2 ** ((SEMI[n["step"]] + 12 * (n["octave"] - 4) + n["alter"]) / 12)
         size = int(rate * n["beats"] * 60 / speed)
+        a, b = pluck(f, size, rate), pluck(f * 1.0015, size, rate)
         for i in range(size):
-            t = i / rate
-            env = min(1, i / 300, (size - i) / 300)
-            v = math.sin(2 * math.pi * f * t) + 0.3 * math.sin(4 * math.pi * f * t)
+            fade = min(1, (size - i) / 200)
             d = math.sin(2 * math.pi * la / 2 * len(out) / rate) if drone else 0
-            out.append(int(32767 * (0.4 * env * v + 0.12 * d) / 1.3))
+            v = 0.38 * fade * (a[i] + b[i]) + 0.08 * d
+            out.append(int(32767 * max(-1, min(1, v))))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -70,6 +88,69 @@ def audio(notes, speed, shift, drone):
         w.setframerate(rate)
         w.writeframes(struct.pack(f"<{len(out)}h", *out))
     return buf.getvalue()
+
+def staff(notes, speed):
+    """Porte çizimi (SVG) ve her notanın başlangıç saniyesi."""
+    order, parts, times, t = "CDEFGAB", [], [], 0.0
+    width = 70 + 46 * len(notes)
+    for y in range(50, 100, 10):
+        parts.append(f'<line x1="5" x2="{width}" y1="{y}" y2="{y}" stroke="#999"/>')
+    parts.append('<text x="8" y="92" font-size="52">&#119070;</text>')
+    for i, n in enumerate(notes):
+        x = 70 + 46 * i
+        pos = order.index(n["step"]) + 7 * (n["octave"] - 4) - 2  # 0 = alt çizgi (Mi4)
+        y = 90 - 5 * pos
+        g = [f'<g class="n" id="n{i}">']
+        for p in list(range(-2, pos - 1, -2)) + list(range(10, pos + 1, 2)):
+            g.append(f'<line x1="{x-10}" x2="{x+10}" y1="{90-5*p}" y2="{90-5*p}" stroke="#999"/>')
+        hollow = n["beats"] >= 2
+        g.append(f'<ellipse cx="{x}" cy="{y}" rx="6" ry="4.5" stroke="currentColor" stroke-width="1.5" fill="{"none" if hollow else "currentColor"}"/>')
+        up = pos < 4
+        sx, end = (x + 6, y - 30) if up else (x - 6, y + 30)
+        if n["beats"] < 4:
+            g.append(f'<line x1="{sx}" x2="{sx}" y1="{y}" y2="{end}" stroke="currentColor" stroke-width="1.5"/>')
+        flags = 2 if n["beats"] <= 0.25 else 1 if n["beats"] < 1 else 0
+        for k in range(flags):
+            fy = end + (7 * k if up else -7 * k)
+            g.append(f'<line x1="{sx}" x2="{sx+9}" y1="{fy}" y2="{fy + (10 if up else -10)}" stroke="currentColor" stroke-width="2"/>')
+        if n["beats"] in (0.75, 1.5, 3):
+            g.append(f'<circle cx="{x+11}" cy="{y-2}" r="2" fill="currentColor"/>')
+        k = koma(n)
+        if k:
+            mark = ("&#9837;" if k < 0 else "&#9839;") + str(abs(k))
+            g.append(f'<text x="{x-21}" y="{y+4}" font-size="11">{mark}</text>')
+        g.append(f'<text x="{x}" y="150" font-size="14" text-anchor="middle">{html.escape(n.get("text", ""))}</text></g>')
+        parts.append("".join(g))
+        times.append(round(t, 3))
+        t += n["beats"] * 60 / speed
+    svg = f'<svg width="{width+10}" height="165" viewBox="0 0 {width+10} 165">{"".join(parts)}</svg>'
+    return svg, times
+
+def player(notes, speed, shift, drone):
+    svg, times = staff(notes, speed)
+    src = base64.b64encode(audio(notes, speed, shift, drone)).decode()
+    page = f"""<div style="background:#fff;color:#111;border-radius:8px;font-family:sans-serif">
+<div id="box" style="overflow-x:auto">{svg}</div>
+<audio id="a" controls style="width:100%" src="data:audio/wav;base64,{src}"></audio></div>
+<script>
+const times={json.dumps(times)}, a=document.getElementById("a"), box=document.getElementById("box");
+let last=-1;
+function tick(){{
+  let i=-1;
+  if(!a.ended && (a.currentTime>0 || !a.paused)) while(i+1<times.length && times[i+1]<=a.currentTime) i++;
+  if(i!==last){{
+    document.querySelectorAll(".n").forEach((g,j)=>g.style.color=g.style.fill=j===i?"#d6336c":"");
+    if(i>=0) box.scrollLeft=70+46*i-box.clientWidth/2;
+    last=i;
+  }}
+  requestAnimationFrame(tick);
+}}
+tick();
+</script>"""
+    if hasattr(st, "iframe"):
+        st.iframe(page, height=250)
+    else:
+        components.html(page, height=250)
 
 def line(notes):
     return " – ".join(name(n) for n in notes)
@@ -88,8 +169,8 @@ def main():
     drone = st.checkbox("La dem sesi (karar farklıysa kapatın)", True)
 
     def play(notes):
-        st.write(line(notes))
-        st.audio(audio(notes, speed, shift, drone), format="audio/wav")
+        st.caption(line(notes))
+        player(notes, speed, shift, drone)
 
     st.header("1. Isınma")
     st.write("Dudak titreterek, sonra “a” ile diziyi zorlamadan inip çıkın.")
@@ -132,7 +213,7 @@ def main():
 
     st.header("6. Bütün söz bölümü")
     st.write("Yavaştan başlayıp asıl hıza çıkın.")
-    st.audio(audio([n for s in syllables for n in s["notes"]], speed, shift, drone), format="audio/wav")
+    player([n for s in syllables for n in s["notes"]], speed, shift, drone)
 
 if __name__ == "__main__":
     main()
